@@ -100,6 +100,8 @@ steps:
           echo "Image pushed: gcr.io/$PROJECT_ID/zag:$$tag"
         done < /workspace/image_tags
 
+timeout: 1800s
+
 options:
   dynamicSubstitutions: true
   logging: CLOUD_LOGGING_ONLY
