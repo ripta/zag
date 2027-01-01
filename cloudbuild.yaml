@@ -1,17 +1,14 @@
 # Combined GCB (cloudbuild) config
 #
-# Setup: Create one or more triggers in GCB. Both branch and tags are supported.
+# Triggers: zag-pr, zag-main, and zag-tag in us-central1.
 #
-# Commit builds (branch push):
+# Image tags pushed by each build:
 #
-#   - Builds and tags: commit-{SHORT_SHA}, latest
-#
-# Tag builds (version tag push matching vX.Y.Z):
-#
-# - Checks if `commit-SHA` image exists
-#   - If yes, retags existing image in GCR
-#   - Otherwise, builds from scratch
-# - Creates the tags: $TAG_NAME, stable, commit-$SHORT_SHA
+# - Pull request: none. The image is built to check it, then discarded.
+# - Push to main: commit-$SHORT_SHA, latest
+# - Release tag (vX.Y.Z or vX.Y.Z.N): $TAG_NAME, stable. Retags the image from
+#   main when it exists. Otherwise builds it, and also pushes commit-$SHORT_SHA.
+# - Any other tag or branch: none. The image is only built.
 
 steps:
   - id: Check-Prebuilt-Image
@@ -21,7 +18,20 @@ steps:
       - '-c'
       - |
         set +e
-        if [[ -n "$TAG_NAME" && "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+
+        # Conditional-Build pushes each tag listed here. It pushes nothing for an empty list.
+        : > /workspace/image_tags
+
+        # On a PR build, BRANCH_NAME is the PR's own branch, and a fork can name it main.
+        # Do not give _PR_NUMBER a default. It would override the value from the PR trigger.
+        if [[ -n "$_PR_NUMBER" ]]; then
+          echo "Build type: PR $_PR_NUMBER; will build without pushing"
+          echo "NEEDS_NEW_BUILD=true" > /workspace/build_status
+          exit 0
+        fi
+
+        # The optional fourth number is a rebuild of the same zig version, such as v0.15.2.1.
+        if [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$$ ]]; then
           echo "Build type: TAG $TAG_NAME"
           echo
           echo "Checking image: gcr.io/$PROJECT_ID/zag:commit-$SHORT_SHA"
@@ -36,12 +46,18 @@ steps:
           fi
 
           echo "Image not found, will build from scratch"
+          printf '%s\n' "commit-$SHORT_SHA" "$TAG_NAME" stable > /workspace/image_tags
           echo "NEEDS_NEW_BUILD=true" > /workspace/build_status
           exit 0
         fi
 
-        echo "Build type: COMMIT $SHORT_SHA"
-        echo "Forced to build new image"
+        if [[ -z "$TAG_NAME" && "$BRANCH_NAME" == "main" ]]; then
+          echo "Build type: COMMIT $SHORT_SHA"
+          echo "Forced to build new image"
+          printf '%s\n' "commit-$SHORT_SHA" latest > /workspace/image_tags
+        else
+          echo "Build type: not main or a release tag; will build without pushing"
+        fi
         echo "NEEDS_NEW_BUILD=true" > /workspace/build_status
 
   - id: Conditional-Build
@@ -61,6 +77,14 @@ steps:
         echo "Setting up buildx for inline cache"
         docker buildx create --use --driver docker-container --name zag-builder || docker buildx use zag-builder
 
+        OUTPUT_ARGS=(--output type=cacheonly)
+        if [ -s /workspace/image_tags ]; then
+          OUTPUT_ARGS=(--push)
+        fi
+        while read -r tag; do
+          OUTPUT_ARGS+=(-t "gcr.io/$PROJECT_ID/zag:$$tag")
+        done < /workspace/image_tags
+
         echo "Rebuilding image with inline cache"
         docker buildx build \
           --build-arg BUILDKIT_INLINE_CACHE=1 \
@@ -69,13 +93,15 @@ steps:
           --label org.opencontainers.image.source=https://github.com/ripta/zag \
           --label org.opencontainers.image.revision=$COMMIT_SHA \
           --platform linux/amd64,linux/arm64 \
-          --push \
-          -t gcr.io/$PROJECT_ID/zag:commit-$SHORT_SHA \
-          -t gcr.io/$PROJECT_ID/zag:latest \
+          "$${OUTPUT_ARGS[@]}" \
           .
 
-        echo "Image pushed: gcr.io/$PROJECT_ID/zag:commit-$SHORT_SHA"
-        echo "Image pushed: gcr.io/$PROJECT_ID/zag:latest"
+        while read -r tag; do
+          echo "Image pushed: gcr.io/$PROJECT_ID/zag:$$tag"
+        done < /workspace/image_tags
+
+timeout: 1800s
 
 options:
   dynamicSubstitutions: true
+  logging: CLOUD_LOGGING_ONLY
